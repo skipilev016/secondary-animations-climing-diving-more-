@@ -1,0 +1,1092 @@
+<roblox version="4"><Item class="LocalScript" referent="WallMovement"><Properties><string name="Name">WallMovement</string><ProtectedString name="Source"><![CDATA[-- Wall movement for R6 characters: vault, window dive with a roll, pull up onto ledges, and hiding against a wall.
+-- MIT License, Copyright (c) 2026 G94NG. Made with AI help. How to install and use it: see README.md.
+--
+-- Jump while moving at something:
+--   low and thin              -> vault, one hand on it
+--   an opening over a low sill -> dive through and roll
+--   taller, up to ClimbMax    -> pull yourself up
+-- Cover key against a wall: back to the wall. Walk to the corner to lean round it. Behind a low wall you sit. The cover
+-- key, jump or walking away lets go.
+-- While a move runs the character has the attribute ParkourMove = Vault / Dive / Climb / Cover, and while you lean
+-- CoverPeek = 1 (to your right) or -1.
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local GuiService = game:GetService("GuiService")
+local TweenService = game:GetService("TweenService")
+local CollectionService = game:GetService("CollectionService")
+local player = Players.LocalPlayer
+local Settings = require(script:WaitForChild("Settings"))
+local Moves = require(script:WaitForChild("Poses"))
+
+-- The cover key, as an input action so keyboard and controller share one handler
+local controls = Instance.new("InputContext")
+controls.Name = "WallMovementControls"
+local coverAction = Instance.new("InputAction")
+coverAction.Name = "Cover"
+coverAction.Type = Enum.InputActionType.Bool
+coverAction.Parent = controls
+for name, key in { Keyboard = Settings.CoverKey, Gamepad = Settings.CoverButton } do
+	local binding = Instance.new("InputBinding")
+	binding.Name = name
+	binding.KeyCode = key
+	binding.Parent = coverAction
+end
+controls.Parent = ReplicatedStorage
+
+local V, UP = Vector3.new, Vector3.yAxis
+local FLAT = V(1, 0, 1)
+
+local VAULT_MIN, VAULT_MAX, VAULT_DEEP = Settings.VaultMin, Settings.VaultMax, Settings.VaultDeep
+local CLIMB_MAX, OPENING = Settings.ClimbMax, Settings.Opening
+local COVER_TALL, COVER_LOW = Settings.CoverTall, Settings.CoverLow
+local COVER_SPEED, COVER_SPEED_LOW = Settings.CoverSpeed, Settings.CoverSpeedLow
+local BACK = 0.6 -- middle of the body to the wall
+local PEEK_TALL, PEEK_LOW = { 0.2, 0.12, 0.26, 0.24 }, { 0.16, 0.1, 0.22, 0.2 } -- leaning: body, head, arms, legs
+
+local character, hum, root
+local joints = {} -- name -> { motor, the turn of its C0 }
+local move -- the running move
+local fade -- the last pose easing off after a move
+local was = {} -- the pose the body had when the move began
+local solid = {} -- body parts whose collision is off during a move
+local tick_ = 0 -- length of this physics step
+local readyAt, catchUntil, nextCatch = 0, 0, 0
+local lean, leanSpeed = 0, 0 -- camera
+
+local ray = RaycastParams.new()
+ray.FilterType = Enum.RaycastFilterType.Exclude
+ray.RespectCanCollide = true
+ray.IgnoreWater = true
+local see = RaycastParams.new()
+see.FilterType = Enum.RaycastFilterType.Exclude
+see.IgnoreWater = true
+local box = OverlapParams.new()
+box.FilterType = Enum.RaycastFilterType.Exclude
+box.RespectCanCollide = true
+box.MaxParts = 1
+
+local function smooth(t)
+	t = math.clamp(t, 0, 1)
+	return t * t * (3 - 2 * t)
+end
+local function flat(v)
+	return v * FLAT
+end
+local function aim() -- look through players and tagged things, collide like your body does
+	local skip = CollectionService:GetTagged(Settings.IgnoreTag)
+	for _, other in Players:GetPlayers() do
+		if other.Character then
+			table.insert(skip, other.Character)
+		end
+	end
+	ray.FilterDescendantsInstances, see.FilterDescendantsInstances, box.FilterDescendantsInstances = skip, skip, skip
+	ray.CollisionGroup, box.CollisionGroup = root.CollisionGroup, root.CollisionGroup
+end
+local function cast(from, by)
+	return workspace:Raycast(from, by, ray)
+end
+local function empty(cf, size)
+	return #workspace:GetPartBoundsInBox(cf, size, box) == 0
+end
+local function usable(part)
+	if not part.Anchored then
+		return false
+	end
+	local at = part
+	while at and at ~= workspace do
+		if at:GetAttribute(Settings.SkipAttribute) or at:FindFirstChildOfClass("Humanoid") then
+			return false
+		end
+		at = at.Parent
+	end
+	return true
+end
+-- Something you can see but walk through (a painted wall over its collision body, a pane) also blocks the way
+local function inSight(from, to)
+	local hit = workspace:Raycast(from, to - from, see)
+	if not hit or hit.Instance.Transparency > 0.9 then
+		return false
+	end
+	local s = hit.Instance.Size
+	local big = math.max(s.X, s.Y, s.Z)
+	return s.X + s.Y + s.Z - big - math.min(s.X, s.Y, s.Z) >= 1.5
+end
+
+local function allowed()
+	return root and root.Parent and hum.Health > 0 and not hum.Sit and not hum.PlatformStand and not root.Anchored
+		and not player:GetAttribute(Settings.OffAttribute)
+		and workspace.CurrentCamera.CameraType == Enum.CameraType.Custom
+end
+local function canStart()
+	return not move and os.clock() > readyAt and allowed()
+		and not UserInputService:GetFocusedTextBox() and not GuiService.MenuIsOpen
+end
+
+------------------------------------------------------------------------------------------------------------------------
+-- What is in front of you
+local function look(dir, reach)
+	local feet = root.Position.Y - 3
+	local near
+	for _, h in { 0.8, 1.6, 2.4, 3.3, 4.2 } do
+		local hit = cast(V(root.Position.X, feet + h, root.Position.Z), dir * reach)
+		if hit and math.abs(hit.Normal.Y) < 0.3 and (not near or hit.Distance < near.Distance - 0.05) then
+			near = hit
+		end
+	end
+	if not near or not usable(near.Instance) then
+		return nil
+	end
+	local normal = flat(near.Normal).Unit
+	if -normal:Dot(dir) < 0.6 then
+		return nil
+	end
+	local into = -normal
+	local face = V(near.Position.X, 0, near.Position.Z)
+	local gap = flat(near.Position - root.Position):Dot(into)
+	local start = face - into * gap
+	-- Going up in steps of a quarter stud: where is it solid, where is the first real opening above something solid
+	local from, wasSolid = nil, false
+	local function good(a, b)
+		return a and b - a >= OPENING
+	end
+	local bottom, top
+	for h = 0.25, 13, 0.25 do
+		local open = h > 9 or cast(V(start.X, feet + h, start.Z), into * (gap + 0.6)) == nil
+		if open then
+			from = from or h
+		else
+			if good(from, h) then
+				if wasSolid then
+					bottom, top = from, h
+					break
+				elseif h - from >= 4.8 then
+					return nil -- you can walk under it
+				end
+			end
+			from, wasSolid = nil, true
+		end
+	end
+	if not bottom then
+		if not from or not wasSolid then
+			return nil
+		end
+		bottom, top = from, 13
+	end
+	if bottom < VAULT_MIN - 0.25 or bottom > CLIMB_MAX + 0.25 then
+		return nil
+	end
+	local y = feet + bottom
+	for _, inside in { 0.3, 0.08 } do
+		local at = face + into * inside
+		local hit = cast(V(at.X, y + 0.4, at.Z), V(0, -1, 0))
+		if hit then
+			y = hit.Position.Y
+			break
+		end
+	end
+	if cast(V(root.Position.X, feet + 3, root.Position.Z), V(0, y - feet - 1.4, 0)) then
+		return nil -- something over your head
+	end
+	return { into = into, face = face, gap = gap, y = y, height = y - feet, opening = feet + top - y, feet = feet, part = near.Instance }
+end
+-- The far side of a wall just under its top, or nil when it is too thick
+local function farSide(w)
+	local back = V(0, w.y - 0.25, 0) + w.face + w.into * (VAULT_DEEP + 0.3)
+	local hit = cast(back, -w.into * (VAULT_DEEP + 0.25))
+	return hit and VAULT_DEEP + 0.3 - hit.Distance or nil
+end
+local function floorUnder(at, y, down)
+	return cast(V(at.X, y, at.Z), V(0, -down, 0))
+end
+local STAND = V(1.8, 4.5, 1.3)
+
+------------------------------------------------------------------------------------------------------------------------
+-- Starting and ending
+local function hold()
+	for part in solid do
+		if part.Parent then
+			part.CanCollide = false
+		end
+	end
+end
+local function begin(kind, m)
+	m.kind, m.time, m.from = kind, 0, root.CFrame.Rotation
+	m.rotate, m.falling = hum.AutoRotate, hum:GetStateEnabled(Enum.HumanoidStateType.FallingDown)
+	move, fade = m, nil
+	character:SetAttribute("ParkourMove", kind)
+	table.clear(solid)
+	for _, part in character:GetChildren() do
+		if part:IsA("BasePart") then
+			solid[part] = part.CanCollide
+		end
+	end
+	hold()
+	hum.Jump = false
+	hum.AutoRotate = false
+	hum:SetStateEnabled(Enum.HumanoidStateType.FallingDown, false)
+	hum:ChangeState(Enum.HumanoidStateType.Physics)
+	-- Starts from the pose the body is in right now (the normal animation stops at once under a move)
+	was = {}
+	for name, joint in joints do
+		was[name] = joint.turn * joint.motor.Transform * joint.turn:Inverse()
+	end
+end
+-- Puts the pose of the move over the normal animation, which has already played for this step
+local function show(dt)
+	local pose, w
+	if move then
+		pose, w = move.draw(dt), 1
+		local blend = smooth(move.time / (move.blend or 0.12))
+		if blend < 1 then
+			for name, joint in pose do
+				pose[name] = was[name] and was[name]:Lerp(joint, blend) or joint
+			end
+		end
+		move.pose = pose
+	elseif fade then
+		fade.time += dt
+		pose, w = fade.pose, 1 - smooth(fade.time / fade.length)
+		if w <= 0 then
+			fade = nil
+		end
+	end
+	if not pose or w <= 0 then
+		return
+	end
+	for name, offset in pose do
+		local joint = joints[name]
+		if joint then
+			joint.motor.Transform = joint.motor.Transform:Lerp(joint.turn:Inverse() * offset * joint.turn, w)
+		end
+	end
+end
+-- velocity nil: something else (a cutscene, a seat, the server) has the body now, only give it back
+local function finish(velocity, grounded)
+	local m = move
+	if not m then
+		return
+	end
+	move = nil
+	fade = { time = 0, length = m.kind == "Climb" and 0.3 or 0.24, pose = m.pose }
+	readyAt = os.clock() + 0.12
+	catchUntil = 0
+	if character then
+		character:SetAttribute("ParkourMove", nil)
+	end
+	for part, collide in solid do
+		if part.Parent then
+			part.CanCollide = collide
+		end
+	end
+	table.clear(solid)
+	if hum and hum.Parent then
+		hum:SetStateEnabled(Enum.HumanoidStateType.FallingDown, m.falling)
+		hum.AutoRotate = m.rotate
+		if hum.Health > 0 and not hum.Sit then
+			hum:ChangeState(grounded and Enum.HumanoidStateType.Running or Enum.HumanoidStateType.Freefall)
+		end
+	end
+	if velocity and root and root.Parent then
+		if m.at then
+			root.CFrame = CFrame.new(m.at - velocity * tick_) * root.CFrame.Rotation
+		end
+		root.AssemblyLinearVelocity = velocity
+		root.AssemblyAngularVelocity = Vector3.zero
+	end
+end
+local function speedNow()
+	return flat(root.AssemblyLinearVelocity).Magnitude
+end
+-- pos is where the body should be when the step is over: the velocity carries it there, whatever the frame rate does
+local function put(pos, rotation, velocity)
+	if move then
+		move.at = pos
+	end
+	root.CFrame = CFrame.new(pos - velocity * tick_) * rotation
+	-- half a step of gravity, or the body would sag with every slow frame
+	root.AssemblyLinearVelocity = velocity + UP * (workspace.Gravity * tick_ / 2)
+	root.AssemblyAngularVelocity = Vector3.zero
+end
+local function facing(dir)
+	return CFrame.lookAlong(Vector3.zero, dir)
+end
+
+------------------------------------------------------------------------------------------------------------------------
+local function startVault(w, dir)
+	local deep = farSide(w)
+	if not deep then
+		return false
+	end
+	local speed = math.clamp(speedNow(), 13, 24)
+	local go = dir:Dot(w.into) > 0.92 and dir or w.into -- keep a slight angle, straighten a wide one
+	local lean_ = go:Dot(w.into)
+	local here = flat(root.Position)
+	local crossing = here + go * ((w.gap + deep / 2) / lean_)
+	local apex = w.y + 1.85
+	for _, d in { w.gap, w.gap + deep / 2, w.gap + deep } do
+		if not empty(CFrame.new(here + go * (d / lean_) + V(0, apex + 0.25, 0)) * facing(go), V(2, 2.6, 1.2)) then
+			return false
+		end
+	end
+	-- Lands further on when you come fast, closer when there is no room
+	local finishAt, grounded, endY
+	for _, past in { math.clamp(speed * 0.3 - deep / 2, 1.9, 5), 1.9 } do
+		local at = here + go * ((w.gap + deep) / lean_ + past)
+		-- never over a wall into a deep drop
+		local floor = not inSight(crossing - go * (deep / 2 + 0.4) + V(0, apex, 0), at + V(0, apex, 0)) and floorUnder(at, w.y + 1, 15)
+		if floor then
+			local level = floor.Position.Y > w.feet - 1.5
+			local y = level and floor.Position.Y + 3 or root.Position.Y - 0.2
+			if empty(CFrame.new(at + V(0, y + 0.1, 0)) * facing(go), STAND) then
+				finishAt, grounded, endY = at, level, y
+				break
+			end
+		end
+	end
+	if not finishAt then
+		return false
+	end
+	local first, total = (crossing - here).Magnitude, (finishAt - here).Magnitude
+	-- In seconds: over the wall at `over`, down at `length`
+	local over = math.clamp(first / speed, 0.2, 0.34)
+	local length = over + math.clamp((total - first) / speed, 0.3, 0.34)
+	local y0 = root.Position.Y
+	local height = { { 0, y0 }, { over, apex }, { length, endY } }
+	local along = { { 0, 0 }, { over, first }, { length, total } }
+	local beat = { { 0, 0 }, { over, 0.5 }, { length, 1 } }
+	local rise, drop = math.max(apex - y0, 0) * 1.9 / over, (endY - apex) * 2 / (length - over)
+	local arrive, leave = math.min(speed, first * 2.2 / over), math.min(speed, (total - first) * 1.3 / (length - over))
+	local function path(t)
+		return here + go * Moves.curve(along, t, arrive, leave) + V(0, Moves.curve(height, t, rise, drop), 0)
+	end
+	local m = { dir = go }
+	local hand = flat(crossing) + go:Cross(UP) * 1.35 + V(0, w.y, 0)
+	function m.draw()
+		local q = Moves.curve(beat, m.time)
+		local pose = Moves.sample(Moves.Vault, q, 0.02)
+		Moves.reach(pose, 1, root.CFrame:PointToObjectSpace(hand), smooth((q - 0.2) / 0.14) * (1 - smooth((q - 0.6) / 0.14)))
+		return pose
+	end
+	function m.step(dt)
+		local t = math.min(m.time, length)
+		put(path(t), m.from:Lerp(facing(go), smooth(m.time / 0.12)), (path(math.min(t + 0.01, length)) - path(math.min(t, length - 0.01))) / 0.01)
+		if m.time >= length then
+			finish(go * leave + V(0, grounded and 0 or -8, 0), grounded)
+		end
+	end
+	begin("Vault", m)
+	return true
+end
+
+local function startDive(w)
+	local into = w.into
+	local deep = farSide(w)
+	if not deep then
+		return false
+	end
+	local here = flat(root.Position)
+	local right = into:Cross(UP)
+	-- Room to both sides in the opening; steer to where the shoulders fit
+	local middle = here + into * (w.gap + deep / 2) + V(0, w.y + math.min(w.opening / 2, 1.1), 0)
+	local r, l = cast(middle, right * 5), cast(middle, right * -5)
+	local a, b = r and r.Distance or 5, l and l.Distance or 5
+	if a + b < 3 then
+		return false
+	end
+	local want = math.min(1.7, (a + b) / 2)
+	local shift = right * (a < want and a - want or b < want and want - b or 0)
+	local apex = w.y + 0.95
+	for _, d in { w.gap, w.gap + deep / 2, w.gap + deep } do
+		if not empty(CFrame.new(here + shift + into * d + V(0, apex, 0)) * facing(into), V(2.3, 1.4, 0.4)) then
+			return false
+		end
+	end
+	if inSight(here + shift + into * math.max(w.gap - 0.4, 0) + V(0, apex, 0), here + shift + into * (w.gap + deep + 2.5) + V(0, apex, 0)) then
+		return false
+	end
+	local down = here + shift + into * (w.gap + deep + 3.4)
+	local floor = floorUnder(down, w.y + 0.9, 11)
+	if not floor or w.feet - floor.Position.Y > 6 then
+		return false
+	end
+	local ground = floor.Position.Y
+	local rolled, out
+	for _, d in { 6, 4.5, 3, 2.2 } do
+		local at = down + into * d
+		local under = floorUnder(at, ground + 2, 3.5)
+		if under and empty(CFrame.new(V(at.X, under.Position.Y + 3.1, at.Z)) * facing(into), STAND)
+			and not cast(down + V(0, ground + 1.6, 0), into * (d + 0.7)) then
+			rolled, out = d, under.Position.Y + 3
+			break
+		end
+	end
+	if not rolled then
+		return false
+	end
+	local speed = math.clamp(speedNow(), 14, 21)
+	local reach = w.gap + deep + 3.4
+	local fly = math.clamp(reach / speed, 0.5, 0.7)
+	local roll = 0.52
+	local cross = (w.gap + deep / 2) / reach
+	local y0 = root.Position.Y
+	local out0 = math.min(14, 1.3 * rolled / roll) -- speed coming out of the roll
+	-- One curve for the whole move, in seconds: the floor takes the speed away gradually
+	local height = { { 0, y0 }, { cross * fly, apex }, { fly, ground + 1.95 }, { fly + 0.22 * roll, ground + 1.62 }, { fly + 0.5 * roll, ground + 1.6 }, { fly + roll, out } }
+	local along = { { 0, 0 }, { fly, reach }, { fly + roll, reach + rolled } }
+	local rise = math.max(apex - y0, 0) * 1.8 / (cross * fly)
+	local clip = Moves.join(Moves.Dive, Moves.Roll, fly, roll)
+	local function path(t)
+		return here + shift * smooth(t / math.max(cross * fly * 0.8, 0.05)) + into * Moves.curve(along, t, reach / fly, out0)
+			+ V(0, Moves.curve(height, t, rise, 0), 0)
+	end
+	local m = { blend = 0.18, dir = into }
+	function m.draw()
+		return Moves.sample(clip, m.time, 0.012)
+	end
+	function m.step()
+		put(path(m.time), m.from:Lerp(facing(into), smooth(m.time / 0.12)), (path(m.time + 0.01) - path(m.time)) / 0.01)
+		if m.time >= fly + roll then
+			finish(into * out0, true)
+		end
+	end
+	begin("Dive", m)
+	return true
+end
+
+local function startClimb(w, air)
+	local into = w.into
+	local hang = w.face - into * 0.78
+	local top = w.face + into * 0.95
+	local floor = floorUnder(top, w.y + 1, 2)
+	if not floor or floor.Normal.Y < 0.75 or not usable(floor.Instance) then
+		return false
+	end
+	local stand = V(top.X, floor.Position.Y + 3, top.Z)
+	if not empty(CFrame.new(stand + V(0, 0.1, 0)) * facing(into), STAND)
+		or not empty(CFrame.new(hang.X, w.y + 1.6, hang.Z) * facing(into), V(1.8, 3, 1))
+		or inSight(V(hang.X, w.y + 1.2, hang.Z), V(top.X, w.y + 1.2, top.Z)) then
+		return false
+	end
+	local start = root.Position
+	local grip = math.max(w.y - 1.1, math.min(start.Y, w.y - 0.7))
+	local length = 1.12 + math.clamp((grip - start.Y - 2.5) * 0.04, 0, 0.1)
+	-- In the air already: the hands are nearly there
+	local skip = air and 0.1 or 0
+	local height = { { skip, start.Y }, { 0.18, grip }, { 0.25, grip - 0.12 }, { 0.32, grip }, { 0.52, w.y + 0.85 },
+		{ 0.72, w.y + 1.75 }, { 0.86, w.y + 2.6 }, { 1, stand.Y } }
+	-- Along the way to the wall, and the bit sideways to be straight in front of it
+	local from, to, last = 0, flat(hang - start):Dot(into), flat(top - start):Dot(into)
+	local side = flat(hang - start) - into * to
+	local ahead = { { skip, from }, { 0.17, to }, { 0.42, to }, { 0.6, to + 0.35 }, { 0.8, last - 0.55 }, { 1, last } }
+	local run = math.clamp(flat(root.AssemblyLinearVelocity):Dot(into) * length, 0, math.max(to, 0) * 2.5 / (0.17 - skip))
+	local m = { dir = into }
+	local right = into:Cross(UP)
+	local edge = V(w.face.X, w.y + 0.05, w.face.Z) + into * 0.15
+	local function grab(s) -- closer together on something narrow
+		local best = 0.9
+		for _, d in { 1.2, 1.6, 2.05 } do
+			if not cast(edge + right * (s * d) + V(0, 0.6, 0), V(0, -0.9, 0)) then
+				break
+			end
+			best = d
+		end
+		return right * (s * best)
+	end
+	local hands = { [1] = edge + grab(1), [-1] = edge + grab(-1) }
+	local walkOut = hum.MoveDirection.Magnitude > 0.1 and 5 or 1.5
+	local function path(u)
+		return flat(start) + side * smooth((u - skip) / 0.17) + into * Moves.curve(ahead, u, run, walkOut * length)
+			+ V(0, Moves.curve(height, u, nil, 0), 0)
+	end
+	function m.draw()
+		local u = math.min(m.time / length + skip, 1)
+		local pose = Moves.sample(Moves.Climb, u, 0.01)
+		for _, s in { 1, -1 } do
+			local late = s < 0 and 0.01 or 0
+			local w_ = smooth((u - 0.12 - late) / 0.07) * (1 - smooth((u - 0.58 - late) / 0.14))
+			Moves.reach(pose, s, root.CFrame:PointToObjectSpace(hands[s]), w_)
+		end
+		return pose
+	end
+	function m.step()
+		local u = math.min(m.time / length + skip, 1)
+		put(path(u), m.from:Lerp(facing(into), smooth(m.time / 0.16)), (path(math.min(u + 0.01, 1)) - path(math.min(u, 0.99))) / (0.01 * length))
+		if u >= 1 then
+			finish(into * walkOut, true)
+		end
+	end
+	begin("Climb", m)
+	return true
+end
+
+-- air: already jumped and a ledge comes past your hands
+local function tryMove(air)
+	if not canStart() then
+		return false
+	end
+	local dir = flat(hum.MoveDirection)
+	if dir.Magnitude < 0.1 then
+		return false
+	end
+	dir = dir.Unit
+	aim()
+	local w = look(dir, air and 1.7 or 2.4 + speedNow() * 0.1)
+	if not w then
+		return false
+	end
+	if air then
+		local above = w.y - root.Position.Y
+		return above > 0.9 and above < 2.7 and w.opening >= 4.8 and startClimb(w, true)
+	end
+	if w.height <= VAULT_MAX then
+		if w.opening < 4.8 then
+			return startDive(w)
+		end
+		return startVault(w, dir)
+	end
+	return w.opening >= 4.8 and w.height <= CLIMB_MAX and w.gap < 3.4 and startClimb(w, false)
+end
+
+------------------------------------------------------------------------------------------------------------------------
+-- Hiding against a wall
+local function wallAt(pos, normal, feet, reach) -- hit at sitting height, and whether it is also there at head height
+	local low = cast(V(pos.X, feet + 1.6, pos.Z), -normal * reach)
+	if not low or low.Normal:Dot(normal) < 0.9 then
+		return nil
+	end
+	local mid = cast(V(pos.X, feet + COVER_LOW - 0.15, pos.Z), -normal * reach)
+	if not mid or math.abs(mid.Distance - low.Distance) > 0.6 then
+		return nil
+	end
+	local high = cast(V(pos.X, feet + COVER_TALL - 0.1, pos.Z), -normal * reach)
+	return mid.Distance < low.Distance and mid or low, high ~= nil and math.abs(high.Distance - low.Distance) < 0.8
+end
+local function startCover()
+	if not canStart() or hum.FloorMaterial == Enum.Material.Air then
+		return false
+	end
+	aim()
+	local feet = root.Position.Y - 3
+	local tries = {}
+	if hum.MoveDirection.Magnitude > 0.1 then
+		table.insert(tries, flat(hum.MoveDirection).Unit)
+	end
+	local ahead = flat(root.CFrame.LookVector)
+	if ahead.Magnitude > 0.1 then
+		ahead = ahead.Unit
+		local side = ahead:Cross(UP)
+		for _, d in { ahead, side, -side, -ahead } do
+			table.insert(tries, d)
+		end
+	end
+	local normal, wall, tall
+	for _, d in tries do
+		local hit = cast(V(root.Position.X, feet + 1.6, root.Position.Z), d * 3.4)
+		if hit and math.abs(hit.Normal.Y) < 0.2 and usable(hit.Instance) then
+			local n = flat(hit.Normal).Unit
+			local found, high = wallAt(root.Position, n, feet, 3.6)
+			if found then
+				normal, wall, tall = n, found, high
+				break
+			end
+		end
+	end
+	if not normal then
+		return false
+	end
+	local right = (-normal):Cross(UP) * -1 -- your right hand once your back is to the wall
+	local function against(hit)
+		return flat(hit.Position) + normal * BACK
+	end
+	local spot = against(wall)
+	if not empty(CFrame.new(spot + normal * 0.15 + V(0, feet + 2.2, 0)) * facing(normal), V(1.6, 2.4, 0.9)) then
+		return false
+	end
+	local m = { blend = 0.12, dir = normal }
+	local start, y = root.Position, feet + 3
+	local low, moving, step, pace = 0, 0, 0, 0
+	local peek, peekSpeed = { 0, 0, 0, 0 }, { 0, 0, 0, 0 } -- body, head, arms, legs: the head goes first, the arms last
+	local way, sit = 1, 1
+	local rush = root.AssemblyLinearVelocity * FLAT
+	local away, atEdge, held = 0, 0, 0
+	local turn = select(2, facing(normal):ToObjectSpace(root.CFrame.Rotation):ToOrientation())
+	function m.draw(dt)
+		local times = tall and PEEK_TALL or PEEK_LOW
+		for n = 1, 4 do
+			peek[n], peekSpeed[n] = TweenService:SmoothDamp(peek[n], atEdge, peekSpeed[n], times[n], math.huge, dt)
+		end
+		m.peek = peek[1]
+		low += ((tall and 0 or 1) - low) * (1 - math.exp(-dt * 9))
+		return Moves.cover({ t = m.time, low = smooth(low), peek = peek, step = step, dir = way, sit = sit, moving = moving,
+			enter = math.min(m.time / 0.44, 1), turn = turn > 0 and -1 or 1 })
+	end
+	function m.step(dt)
+		aim()
+		local input = flat(hum.MoveDirection)
+		if UserInputService:GetFocusedTextBox() then
+			input = Vector3.zero
+		end
+		local wish = input:Dot(right)
+		local arrived = m.time > 0.42
+		if input:Dot(normal) > 0.75 and arrived then
+			away += dt
+			if away > 0.12 then
+				finish(normal * 6, true)
+				return
+			end
+		else
+			away = 0
+		end
+		local side = wish > 0.35 and 1 or wish < -0.35 and -1 or 0
+		if side ~= 0 and arrived and (side == way or moving < 0.15) then
+			way = side
+			if math.abs(peek[1]) < 0.1 then
+				sit = side
+			end
+		end
+		local velocity, stopped = Vector3.zero, false
+		local still = side == 0 or not arrived or side ~= way
+		pace += ((still and 0 or math.min(math.abs(wish), 1)) - pace) * (1 - math.exp(-dt * 12))
+		if arrived and (not still or pace > 0.03) then
+			local go = right * way
+			local by = (tall and COVER_SPEED or COVER_SPEED_LOW) * pace * dt
+			local probe = V(spot.X, 0, spot.Z) + go * by
+			local here, high = wallAt(probe, normal, y - 3, 1.5)
+			local corner = wallAt(V(spot.X, 0, spot.Z) + go * 0.46, normal, y - 3, 1.5) -- from the spot, not the step, or the lean flickers
+			local floor = floorUnder(probe, y - 1, 3.4)
+			local blocked = cast(V(spot.X, y - 1.2, spot.Z), go * 1.35) or cast(V(spot.X, y + 0.3, spot.Z), go * 1.35)
+			if blocked then
+				stopped, held, pace = true, 0, 0
+			elseif here and corner and floor and math.abs(floor.Position.Y + 3 - y) < 0.7 and usable(here.Instance) then
+				local to = against(here)
+				velocity = (to - spot) / math.max(dt, 0.001)
+				spot, y, tall = to, y + (floor.Position.Y + 3 - y) * (1 - math.exp(-dt * 14)), high
+				step += by
+				held = 0
+			else
+				stopped, pace = true, 0
+				held = (corner or still) and 0 or held + dt
+			end
+		else
+			held = 0
+		end
+		atEdge = held > 0.07 and side or 0
+		character:SetAttribute("CoverPeek", atEdge ~= 0 and atEdge or nil)
+		moving += ((stopped and 0 or math.min(pace * 1.2, 1)) - moving) * (1 - math.exp(-dt * 14))
+		local s = math.clamp(m.time / 0.36, 0, 1)
+		local goal = V(spot.X, y, spot.Z)
+		-- Carries the speed you came with into the wall instead of stopping dead
+		local toward = goal - start
+		local carry = toward.Magnitude > 0.05 and toward.Unit * math.clamp(rush:Dot(toward.Unit) * 0.36, 0, toward.Magnitude * 2.4) or Vector3.zero
+		local at = start:Lerp(goal, smooth(s)) + carry * (s * (1 - s) * (1 - s))
+		put(at, facing(normal) * CFrame.Angles(0, turn * (1 - smooth((m.time - 0.1) / 0.32)), 0), velocity)
+		m.right = right
+	end
+	begin("Cover", m)
+	return true
+end
+
+------------------------------------------------------------------------------------------------------------------------
+local function leaveCover()
+	character:SetAttribute("CoverPeek", nil)
+	finish(move.dir * 2, true)
+end
+UserInputService.JumpRequest:Connect(function()
+	if not character or not root then
+		return
+	end
+	if move then
+		if move.kind == "Cover" and move.time > 0.35 then
+			leaveCover()
+			readyAt = os.clock() + 0.35
+		end
+		return
+	end
+	if hum.FloorMaterial ~= Enum.Material.Air then
+		if not tryMove(false) then
+			catchUntil = os.clock() + 0.75 -- in the air, look out for a ledge
+		end
+	end
+end)
+coverAction.Pressed:Connect(function()
+	if move and move.kind == "Cover" then
+		leaveCover()
+	else
+		startCover()
+	end
+end)
+
+local function update(dt)
+	if move then
+		if not allowed() then
+			character:SetAttribute("CoverPeek", nil)
+			finish(nil, false)
+			return
+		end
+		if hum:GetState() ~= Enum.HumanoidStateType.Physics then
+			hum:ChangeState(Enum.HumanoidStateType.Physics)
+		end
+		hold()
+		tick_ = math.min(dt, 0.05)
+		move.time += tick_
+		move.step(math.min(dt, 0.05))
+		if not move then
+			character:SetAttribute("CoverPeek", nil)
+		end
+	elseif os.clock() < catchUntil and os.clock() > nextCatch and hum.FloorMaterial == Enum.Material.Air then
+		nextCatch = os.clock() + 0.04
+		tryMove(true)
+	end
+end
+RunService.PreSimulation:Connect(function(dt)
+	if root and root.Parent then
+		update(dt)
+		show(math.min(dt, 0.05))
+	end
+end)
+
+-- Leaning round a corner takes the camera along, so you see what your head sees
+RunService:BindToRenderStep("WallMovementLean", Enum.RenderPriority.Camera.Value + 2, function(dt)
+	local goal = move and move.kind == "Cover" and move.peek or 0
+	lean, leanSpeed = TweenService:SmoothDamp(lean, goal, leanSpeed, 0.1, math.huge, dt)
+	if math.abs(lean) < 0.003 then
+		return
+	end
+	local camera = workspace.CurrentCamera
+	local right = move and move.right
+	if not right or camera.CameraType ~= Enum.CameraType.Custom then
+		return
+	end
+	local by = right * lean * Settings.CameraLean
+	if by.Magnitude < 0.001 then
+		return
+	end
+	local hit = workspace:Spherecast(camera.CFrame.Position, 0.3, by, ray)
+	camera.CFrame += hit and by.Unit * math.max(hit.Distance - 0.1, 0) or by
+end)
+
+local function clear()
+	move, fade, character, hum, root = nil, nil, nil, nil, nil
+	table.clear(solid)
+	table.clear(joints)
+end
+local function bind(c)
+	clear()
+	local h, r = c:WaitForChild("Humanoid", 10), c:WaitForChild("HumanoidRootPart", 10)
+	if not h or not r then
+		return
+	end
+	if h.RigType ~= Enum.HumanoidRigType.R6 then
+		warn("[WallMovement] only works with R6 characters. Set the avatar type of your game to R6.")
+		return
+	end
+	local torso = c:WaitForChild("Torso", 10)
+	if not torso then
+		return
+	end
+	for name, parent in { RootJoint = r, Neck = torso, ["Right Shoulder"] = torso, ["Left Shoulder"] = torso, ["Right Hip"] = torso, ["Left Hip"] = torso } do
+		local motor = parent:WaitForChild(name, 10)
+		if not motor then
+			return
+		end
+		joints[name] = { motor = motor, turn = motor.C0.Rotation }
+	end
+	if player.Character == c then
+		character, hum, root = c, h, r
+	end
+end
+player.CharacterRemoving:Connect(clear)
+player.CharacterAdded:Connect(bind)
+if player.Character then
+	task.spawn(bind, player.Character)
+end
+]]></ProtectedString></Properties><Item class="ModuleScript" referent="Poses"><Properties><string name="Name">Poses</string><ProtectedString name="Source"><![CDATA[-- The key poses of every move, and the maths that blends them.
+-- MIT License, Copyright (c) 2026 G94NG. Made with AI help.
+-- A key is { u, root, neck, right arm, left arm, right leg, left leg }, u = 0..1 of the move. A joint is
+-- { x, y, z, rx, ry, rz } in the parent body's axes (degrees): rx+ swings a limb forward and
+-- up, rx- leans the body forward, rz- leans it to its right. Numbers are blended, not CFrames, so a roll can go right round.
+local M = {}
+local NAMES = { "RootJoint", "Neck", "Right Shoulder", "Left Shoulder", "Right Hip", "Left Hip" }
+
+-- Right hand on the wall (reach pins it), body tipped over it, legs trailing past on the left.
+M.Vault = {
+	{ 0.00, { 0, -0.05, 0, -8, 0, 0 }, { 0, 0, 0, 2, 0, 0 }, { 0, 0, 0, 34, 0, 6 }, { 0, 0, 0, -16, 0, -30 }, { 0, 0, 0, 30, 0, 2 }, { 0, 0, 0, -22, 0, -2 } },
+	{ 0.10, { 0, -0.08, 0, -12, 4, -6 }, { 0, 0, 0, 5, 0, 3 }, { 0, 0, 0, 72, 0, 8 }, { 0, 0, 0, 5, 0, -58 }, { 0, 0.2, 0, 30, 0, 0 }, { 0, 0, 0, -20, 0, -8 } },
+	{ 0.25, { 0, 0, 0, -14, 8, -23 }, { 0, 0, 0, 6, 0, 10 }, { 0, 0, 0, 44, 0, 22 }, { 0, 0, 0, 8, 0, -76 }, { 0, 0.25, 0, -8, 0, -16 }, { 0, 0, 0, -24, 0, -32 } },
+	{ 0.50, { 0, 0, 0, -12, 6, -40 }, { 0, 0, 0, 6, 0, 22 }, { 0, 0, 0, 6, 0, 40 }, { 0, 0, 0, 4, 0, -68 }, { 0, 0.4, 0, -34, 0, -36 }, { 0, 0, 0, -20, 0, -46 } },
+	{ 0.70, { 0, 0, 0, -9, 2, -32 }, { 0, 0, 0, 4, 0, 18 }, { 0, 0, 0, -24, 0, 42 }, { 0, 0, 0, 16, 0, -54 }, { 0, 0.3, 0, -20, 0, -28 }, { 0, 0, 0, -8, 0, -36 } },
+	{ 0.86, { 0, -0.05, 0, -8, 0, -13 }, { 0, 0, 0, 2, 0, 6 }, { 0, 0, 0, -24, 0, 30 }, { 0, 0, 0, 38, 0, -28 }, { 0, 0, 0, -14, 0, -4 }, { 0, 0, 0, 14, 0, -13 } },
+	{ 1.00, { 0, -0.16, 0, -9, 0, -2 }, { 0, 0, 0, 0, 0, 0 }, { 0, 0, 0, -14, 0, 18 }, { 0, 0, 0, 50, 0, -11 }, { 0, 0, 0, -20, 0, 2 }, { 0, 0, 0, 26, 0, -2 } },
+}
+-- Off both feet with the legs wide, left arm first, flat through the opening.
+M.Dive = {
+	{ 0.00, { 0, -0.1, 0, -10, 0, 0 }, { 0, 0, 0, 4, 0, 0 }, { 0, 0, 0, 14, 0, 14 }, { 0, 0, 0, -8, 0, -40 }, { 0, 0, 0, 12, 0, 5 }, { 0, 0, 0, -12, 0, -4 } },
+	{ 0.17, { 0, 0, 0, -44, 0, 3 }, { 0, 0, 0, 22, 0, 0 }, { 0, 0, 0, 78, 0, 26 }, { 0, 0, 0, 108, 0, -34 }, { 0, 0, 0, -16, 0, 25 }, { 0, 0, 0, -26, 0, -29 } },
+	{ 0.34, { 0, 0, 0, -76, 0, 4 }, { 0, 0, 0, 30, 0, 0 }, { -0.05, 0, 0, 138, 0, 8 }, { 0.12, 0, 0, 156, 0, -4 }, { 0, 0, 0, -14, 0, 13 }, { 0, 0, 0, -6, 0, -16 } },
+	{ 0.66, { 0, 0, 0, -94, 0, -7 }, { 0, 0, 0, 18, 0, 0 }, { -0.12, 0, 0, 164, 0, -4 }, { 0.15, 0, 0, 158, 0, 6 }, { 0, 0, 0, -9, 0, 3 }, { 0, 0, 0, 2, 0, -5 } },
+	{ 1.00, { 0, 0, 0, -140, 0, -16 }, { 0, 0, 0, -20, 0, 12 }, { 0, 0, 0, 132, 0, 4 }, { 0, 0, 0, 146, 0, -8 }, { 0, 0.05, 0, 14, 0, 6 }, { 0, 0, 0, 30, 0, -9 } },
+}
+-- Over the right shoulder, lying on its side for a moment, legs trailing left, up in a lunge.
+M.Roll = {
+	{ 0.00, { 0, 0, 0, -140, 0, -16 }, { 0, 0, 0, -20, 0, 12 }, { 0, 0, 0, 132, 0, 4 }, { 0, 0, 0, 146, 0, -8 }, { 0, 0.05, 0, 14, 0, 6 }, { 0, 0, 0, 30, 0, -9 } },
+	{ 0.20, { 0, 0, 0, -202, 0, -30 }, { 0, 0, 0, -40, 0, 12 }, { 0, 0, 0, 84, 0, -4 }, { 0, 0, 0, 104, 0, 4 }, { 0, 0.25, 0, 58, 0, 4 }, { 0, 0.15, 0, 40, 0, -10 } },
+	{ 0.40, { 0, 0, 0, -262, 0, -54 }, { 0, 0, 0, -32, 0, 10 }, { 0, 0, 0, 58, 0, -6 }, { 0, 0, 0, 66, 0, 2 }, { 0, 0.25, 0, 62, 0, 2 }, { 0, 0.15, 0, 42, 0, -8 } },
+	{ 0.56, { 0, 0, 0, -304, 0, -64 }, { 0, 0, 0, -18, 0, 12 }, { 0, 0, 0, 40, 0, 4 }, { 0, 0, 0, 34, 0, -14 }, { 0, 0.2, 0, 44, 0, 0 }, { 0, 0.05, 0, 14, 0, -14 } },
+	{ 0.72, { 0, 0, 0, -334, 0, -44 }, { 0, 0, 0, -6, 0, 16 }, { 0, 0, 0, 22, 0, 22 }, { 0, 0, 0, 24, 0, -40 }, { 0, 0.3, 0, 52, 0, 8 }, { 0, 0, 0, -20, 0, -20 } },
+	{ 0.87, { 0, -0.2, 0, -347, 0, -24 }, { 0, 0, 0, 0, 0, 12 }, { 0, 0, 0, 10, 0, 24 }, { 0, 0, 0, 30, 0, -32 }, { 0, 0.15, 0, 34, 0, 10 }, { 0, 0, 0, -30, 0, -20 } },
+	{ 1.00, { 0, -0.15, 0, -351, 0, -9 }, { 0, 0, 0, 1, 0, 4 }, { 0, 0, 0, -14, 0, 18 }, { 0, 0, 0, 34, 0, -16 }, { 0, 0, 0, 18, 0, 4 }, { 0, 0, 0, -26, 0, -8 } },
+}
+-- Arms swing up sideways, both hands on the edge (reach pins them), head thrown back in the pull, left
+-- knee out to the side, arms flare while standing up.
+M.Climb = {
+	{ 0.00, { 0, -0.15, 0, -8, 0, 0 }, { 0, 0, 0, 10, 0, 0 }, { 0, 0, 0, -8, 0, 20 }, { 0, 0, 0, -8, 0, -20 }, { 0, 0, 0, 10, 0, 3 }, { 0, 0, 0, -12, 0, -3 } },
+	{ 0.07, { 0, -0.05, 0, -4, 0, 0 }, { 0, 0, 0, 16, 0, 0 }, { 0, 0, 0, 2, 0, 52 }, { 0, 0, 0, 2, 0, -46 }, { 0, 0, 0, -4, 0, 4 }, { 0, 0, 0, -10, 0, -4 } },
+	{ 0.13, { 0, 0, 0, -2, 0, 0 }, { 0, 0, 0, 18, 0, 0 }, { 0, 0, 0, 14, 0, 96 }, { 0, 0, 0, 14, 0, -90 }, { 0, 0, 0, -6, 0, 4 }, { 0, 0, 0, 0, 0, -4 } },
+	{ 0.20, { 0, 0, 0, 2, 0, 0 }, { 0, 0, 0, 16, 0, 0 }, { 0.25, 0, 0, 30, 0, 128 }, { -0.25, 0, 0, 30, 0, -126 }, { 0, 0.05, 0, 14, 0, 4 }, { 0, 0, 0, 5, 0, -4 } },
+	{ 0.31, { 0, 0, 0, 3, 0, 0 }, { 0, 0, 0, 20, 0, 0 }, { 0.25, 0, 0, 32, 0, 128 }, { -0.25, 0, 0, 32, 0, -128 }, { 0, 0.1, 0, 10, 0, 4 }, { 0, 0, 0, 2, 0, -4 } },
+	{ 0.40, { 0, 0, 0, -2, 0, 2 }, { 0, 0, 0, 46, 0, 0 }, { 0.25, 0, 0, 40, 0, 80 }, { -0.25, 0, 0, 40, 0, -80 }, { 0, 0, 0, -6, 0, 4 }, { 0, 0.05, 0, 10, 0, -4 } },
+	{ 0.50, { 0, 0, 0, -10, 0, 0 }, { 0, 0, 0, 42, 0, 0 }, { 0, 0, 0, 36, 0, 48 }, { 0, 0, 0, 36, 0, -48 }, { 0, 0, 0, -10, 0, 4 }, { 0, 0.15, 0, 16, 0, -8 } },
+	{ 0.62, { 0, 0, 0, -21, 0, -5 }, { 0, 0, 0, 10, 0, 3 }, { 0, 0, 0, 28, 0, 40 }, { 0, 0, 0, 30, 0, -44 }, { 0, 0, 0, -8, 0, 4 }, { -0.1, 0.7, 0, 12, 0, -20 } },
+	{ 0.74, { 0, -0.05, 0, -24, 0, -10 }, { 0, 0, 0, -6, 0, 5 }, { 0, 0, 0, 20, 0, 34 }, { 0, 0, 0, 26, 0, -38 }, { 0, 0, 0, -16, 0, 6 }, { -0.15, 0.75, -0.2, 72, 0, -25 } },
+	{ 0.86, { 0, -0.12, 0, -16, 0, -4 }, { 0, 0, 0, 0, 0, 2 }, { 0, 0, 0, 4, 0, 38 }, { 0, 0, 0, 8, 0, -40 }, { 0, 0.55, 0, 32, 0, 5 }, { -0.05, 0.3, -0.05, 30, 0, -12 } },
+	{ 1.00, { 0, -0.1, 0, -5, 0, 0 }, { 0, 0, 0, 0, 0, 0 }, { 0, 0, 0, -2, 0, 30 }, { 0, 0, 0, -2, 0, -30 }, { 0, 0, 0, 4, 0, 5 }, { 0, 0, 0, 2, 0, -5 } },
+}
+-- Wall cover. The body faces away from the wall. The leans are for the body's right, mirrored for left.
+M.Hide = {
+	{ 0, { 0, -0.05, 0.03, 3, 0, 0 }, { 0, 0, 0, -3, 0, 0 }, { 0, 0, 0, -4, 0, 4 }, { 0, 0, 0, -4, 0, -4 }, { 0, 0, 0, 4, 0, 1 }, { 0, 0, 0, 4, 0, -1 } },
+	{ 1, { 0.62, -0.1, -0.05, -4, -12, -14 }, { 0, 0, 0, 12, -54, 17 }, { 0.03, 0, 0, 9, 0, 15 }, { 0, 0, 0, -5, 0, -13 }, { 0, 0, 0, 6, 0, 14 }, { 0, 0.02, 0, 2, 0, -6 } },
+}
+M.Sit = {
+	{ 0, { 0, -1.45, 0, -6, 0, 0 }, { 0, -0.05, 0, -6, 0, 0 }, { 0, 0, 0, 10, 0, 5 }, { 0, 0, 0, 10, 0, -5 }, { 0, 0.23, -0.1, 87, 0, 13 }, { 0, 0.65, -0.2, 74, 0, -2 } },
+	{ 1, { 0.78, -1.44, -0.1, -13, -10, -17 }, { 0, 0, 0, 12, -48, 18 }, { 0.05, 0, 0, 14, 0, 17 }, { 0, 0, 0, 0, 0, -11 }, { 0, 0.28, -0.1, 94, 0, -4 }, { 0, 0.65, -0.2, 82, 0, -30 } },
+}
+
+local function build(v)
+	return CFrame.new(v[1], v[2], v[3]) * CFrame.Angles(math.rad(v[4]), math.rad(v[5]), math.rad(v[6]))
+end
+local function smooth(t)
+	t = math.clamp(t, 0, 1)
+	return t * t * (3 - 2 * t)
+end
+M.smooth = smooth
+
+-- Smooth curve through the keys (Hermite with the neighbours' slope), so no joint stops at a key.
+local function joint(clip, u, j)
+	local i = 1
+	while i < #clip - 1 and u > clip[i + 1][1] do
+		i += 1
+	end
+	local a, b = clip[i], clip[i + 1]
+	local before, after = clip[i - 1] or a, clip[i + 2] or b
+	local span = b[1] - a[1]
+	local s = math.clamp((u - a[1]) / span, 0, 1)
+	local s2, s3 = s * s, s * s * s
+	local v = {}
+	for k = 1, 6 do
+		local p0, p1 = a[j + 1][k], b[j + 1][k]
+		local m0 = (p1 - before[j + 1][k]) / (b[1] - before[1]) * span
+		local m1 = (after[j + 1][k] - p0) / (after[1] - a[1]) * span
+		v[k] = (2 * s3 - 3 * s2 + 1) * p0 + (s3 - 2 * s2 + s) * m0 + (3 * s2 - 2 * s3) * p1 + (s3 - s2) * m1
+	end
+	return v
+end
+-- lag: the left arm and the neck run this much behind, so the two sides never move as one
+function M.sample(clip, u, lag)
+	local out = {}
+	for j, name in NAMES do
+		out[name] = build(joint(clip, (j == 4 or j == 2) and u - (lag or 0) or u, j))
+	end
+	return out
+end
+-- Two clips one after the other, in seconds, as one curve: no change of speed where they meet
+function M.join(a, b, ta, tb)
+	local out = {}
+	for _, key in a do
+		local copy = table.clone(key)
+		copy[1] = key[1] * ta
+		table.insert(out, copy)
+	end
+	for i = 2, #b do
+		local copy = table.clone(b[i])
+		copy[1] = ta + b[i][1] * tb
+		table.insert(out, copy)
+	end
+	return out
+end
+
+-- One number along keys { t, value }: passes through every key without stopping and never swings past one.
+-- from, to: speed at the first and last key (nil: whatever fits)
+function M.curve(keys, t, from, to)
+	local n = #keys
+	t = math.clamp(t, keys[1][1], keys[n][1])
+	local i = 1
+	while i < n - 1 and t > keys[i + 1][1] do
+		i += 1
+	end
+	local function secant(k)
+		return (keys[k + 1][2] - keys[k][2]) / (keys[k + 1][1] - keys[k][1])
+	end
+	local function slope(k)
+		if k == 1 then
+			return from or secant(1)
+		elseif k == n then
+			return to or secant(n - 1)
+		end
+		local a, b = secant(k - 1), secant(k)
+		if a * b <= 0 then
+			return 0
+		end
+		local ha, hb = keys[k][1] - keys[k - 1][1], keys[k + 1][1] - keys[k][1]
+		local w1, w2 = 2 * hb + ha, hb + 2 * ha
+		return (w1 + w2) / (w1 / a + w2 / b)
+	end
+	local h = keys[i + 1][1] - keys[i][1]
+	local s = (t - keys[i][1]) / h
+	local s2, s3 = s * s, s * s * s
+	return (2 * s3 - 3 * s2 + 1) * keys[i][2] + (s3 - 2 * s2 + s) * h * slope(i)
+		+ (3 * s2 - 2 * s3) * keys[i + 1][2] + (s3 - s2) * h * slope(i + 1)
+end
+
+-- Turns an arm so its hand is at target (in the root's space). side 1 = right. The arm may slide out of the shoulder a little.
+local SLACK = 0.45
+function M.reach(pose, side, target, w)
+	if w <= 0 then
+		return
+	end
+	local name = side > 0 and "Right Shoulder" or "Left Shoulder"
+	local goal = pose.RootJoint:PointToObjectSpace(target) - Vector3.new(side, 0.5, 0)
+	local hand = Vector3.new(0.5 * side, -1.5, 0)
+	local now = pose[name].Rotation * hand
+	local axis = now:Cross(goal)
+	local turn = pose[name].Rotation
+	if axis.Magnitude > 0.001 then
+		turn = CFrame.fromAxisAngle(axis.Unit, now:Angle(goal)) * turn
+	end
+	local slide = goal - turn * hand
+	if slide.Magnitude > SLACK then
+		slide = slide.Unit * SLACK
+	end
+	pose[name] = pose[name]:Lerp(CFrame.new(slide) * turn, w)
+end
+
+local SWAP = { 1, 2, 4, 3, 6, 5 }
+local function side(key, s, j) -- joint j of a lean, mirrored when s < 0
+	if s > 0 then
+		return key[j + 1]
+	end
+	local v = key[SWAP[j] + 1]
+	return { -v[1], v[2], v[3], v[4], -v[5], -v[6] }
+end
+-- A look to one side, a pause, a look somewhere else: quick turns, uneven pauses
+local LOOKS = { -34, 6, 38, 22, -40, -12, 30, -26, 0 }
+local function glance(t)
+	local i = math.floor(t / 1.5)
+	local late = (i * 0.37 % 1) * 0.6
+	local a, b = LOOKS[(i - 1) % #LOOKS + 1], LOOKS[i % #LOOKS + 1]
+	return a + (b - a) * smooth((t - i * 1.5 - late) / 0.26)
+end
+local BEHIND = { 2, 1, 3, 3, 4, 4 } -- which of o.peek drives a joint: 1 body, 2 head, 3 arms, 4 legs
+-- o: t; low 0..1 (sitting behind a low wall); peek { body, head, arms, legs }, each -1..1, + = to the body's right;
+-- step (studs shuffled), dir (1 = to the body's right), moving 0..1; enter 0..1 and turn (-1 / 1), the turn into the wall
+M.STRIDE = 1.4 -- studs for one step of both feet
+function M.cover(o)
+	local breath = math.sin(o.t * 1.9)
+	local look = glance(o.t) * (1 - o.moving) - 42 * o.dir * o.moving
+	local out = {}
+	for j = 1, 6 do
+		local w = o.peek[j == 1 and 1 or j == 2 and 2 or j <= 4 and 3 or 4]
+		local s, v = w >= 0 and 1 or -1, {}
+		local up, down = M.Hide[1][j + 1], M.Sit[1][j + 1]
+		local upLean, downLean = side(M.Hide[2], s, j), side(M.Sit[2], s, j)
+		if j >= 5 and o.sit < 0 then
+			down = side(M.Sit[1], -1, j)
+		end
+		for k = 1, 6 do
+			local a = up[k] + (down[k] - up[k]) * o.low
+			local b = upLean[k] + (downLean[k] - upLean[k]) * o.low
+			v[k] = a + (b - a) * math.abs(w)
+		end
+		out[j] = v
+	end
+	local still = 1 - math.abs(o.peek[2])
+	out[1][2] += breath * 0.012
+	out[2][4] += breath
+	out[2][5] += look * still * (1 - 0.2 * o.low)
+	out[3][6] += breath * 0.7
+	out[4][6] -= breath * 0.7
+	if o.moving > 0.005 then
+		-- The leading foot steps out while the other one stands, then the other one closes up. A standing foot stays put.
+		local m, half = o.moving, M.STRIDE / 4
+		for n = 0, 1 do
+			local j = (o.dir > 0) == (n == 0) and 5 or 6
+			local p = (o.step / M.STRIDE + n * 0.5) % 1
+			local swing = p < 0.5
+			local at = swing and -half + 2 * half * smooth(p * 2) or half - 2 * half * (p - 0.5) * 2
+			local lift = swing and math.sin(p * 2 * math.pi) or 0
+			local tall = (1 - o.low) * m
+			out[j][6] += math.deg(math.asin((at + (n == 0 and 0.3 or -0.3)) / 2)) * o.dir * tall
+			out[j][2] += 0.22 * lift * tall
+			out[j][4] += (10 * lift) * tall
+			-- sitting: heels reach out and pull, the seat lifts
+			out[j][6] += (10 * at / half + (n == 0 and 5 or -5)) * o.dir * o.low * m
+			out[j][4] += 9 * lift * o.low * m
+		end
+		local beat = math.sin(o.step / M.STRIDE * 2 * math.pi)
+		out[1][2] -= (0.05 + 0.04 * math.cos(o.step / M.STRIDE * 4 * math.pi)) * m
+		out[1][6] -= (2.5 * o.dir + 2 * beat * o.dir) * m
+		out[3][4] += 7 * beat * m
+		out[4][4] -= 7 * beat * m
+		out[3][6] += 5 * m
+		out[4][6] -= 5 * m
+	end
+	-- Turning the back to the wall: the head goes first, one foot comes up, the arms swing out behind it
+	if o.enter < 1 then
+		local early = math.sin(math.pi * smooth(o.enter * 1.35))
+		local bell = math.sin(math.pi * o.enter)
+		local late = math.sin(math.pi * smooth(o.enter * 1.3 - 0.3))
+		out[2][5] += 28 * o.turn * early
+		out[2][4] += 20 * math.max(1 - o.enter * 3, 0)
+		local j = o.turn > 0 and 5 or 6
+		out[j][2] += 0.28 * bell * (1 - o.low)
+		out[j][4] += 34 * bell * (1 - o.low)
+		out[3][6] += 20 * late
+		out[4][6] -= 20 * late
+		out[3][4] += 14 * o.turn * late
+		out[4][4] -= 14 * o.turn * late
+		out[1][6] += 5 * o.turn * bell
+	end
+	local pose = {}
+	for j, name in NAMES do
+		pose[name] = build(out[j])
+	end
+	return pose
+end
+return M
+]]></ProtectedString></Properties></Item><Item class="ModuleScript" referent="Settings"><Properties><string name="Name">Settings</string><ProtectedString name="Source"><![CDATA[-- Everything you are most likely to change. Distances are in studs.
+return {
+	-- Keys for hiding against a wall. Vault, dive and pull up use the normal jump button.
+	CoverKey = Enum.KeyCode.Q,
+	CoverButton = Enum.KeyCode.ButtonB,
+
+	VaultMin = 1.5, -- lowest wall that is vaulted, measured from your feet
+	VaultMax = 4.6, -- highest wall that is vaulted, and highest window sill for a dive
+	VaultDeep = 3.2, -- walls thicker than this are not vaulted
+	ClimbMax = 8, -- highest ledge you can pull yourself up to
+	Opening = 2.3, -- smallest height of a window for a dive
+
+	CoverTall = 5, -- walls this high: hide standing
+	CoverLow = 3, -- walls this high: hide sitting
+	CoverSpeed = 4.4, -- studs per second along the wall, standing
+	CoverSpeedLow = 2.6, -- and sitting
+	CameraLean = 1.7, -- how far the camera moves along when you lean round a corner (0 = off)
+
+	-- Give a part or model this attribute (true) and none of the moves use it
+	SkipAttribute = "NoParkour",
+	-- Give the player this attribute (true) to switch all moves off, for example in a cutscene
+	OffAttribute = "WallMovementOff",
+	-- Give NPCs or other things this CollectionService tag and the moves look straight through them
+	IgnoreTag = "WallMovementIgnore",
+}
+]]></ProtectedString></Properties></Item></Item></roblox>
